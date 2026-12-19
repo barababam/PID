@@ -256,9 +256,7 @@ function drawSwitch() {
   disc(SW.x, ly, 20, C.dark);                                                     // 레버 머리
   disc(SW.x, SW.y, 8, C.panel);                                                   // 회전축 표시
   // ON / OFF 글자 (켜진 쪽은 진하게)
-  ctx.font = '600 26px system-ui, sans-serif'; ctx.textAlign = 'center';
-  ctx.fillStyle = swUp ? C.dark : C.dim;  ctx.fillText('ON',  SW.x, SW.y - SW.h / 2 - 18);
-  ctx.fillStyle = swUp ? C.dim : C.dark;  ctx.fillText('OFF', SW.x, SW.y + SW.h / 2 + 40);
+ 
 }
 
 /* 스위치 영역을 클릭했는지 */
