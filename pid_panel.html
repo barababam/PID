@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<!--
+  ============================================================================
+  PID demo — 패널형 (Voltix Electronics Lab의 "PID demo" 영상을 참고해 웹으로 재현)
+  ----------------------------------------------------------------------------
+  · 화면: 하얀 패널 위에
+      - 위쪽 풀리에 꽂힌 금속 막대(로봇팔) ← 빨간 벨트 → 아래쪽 모터 풀리
+      - 왼쪽 토글 스위치: ON(위) → 막대가 오른쪽으로, OFF(아래) → 왼쪽으로
+      - 오른쪽 손잡이 3개: P, I, D 게인
+  · 조작:
+      - 손잡이를 드래그(또는 마우스 휠)로 돌림
+      - 막대 주변을 마우스로 누르거나 끌면 그 방향이 목표 각도가 됨 (막대는 PID로 따라옴)
+  · 제어식 (시간영역):  u(t) = Kp·e(t) + Ki·∫₀ᵗ e(τ)dτ + Kd·de(t)/dt
+  · 외부 라이브러리 없이 HTML + CSS + JavaScript 한 파일
+  ============================================================================
+-->
+<html lang="ko">
+<head>
+  <!-- 한글 인코딩 -->
+  <meta charset="UTF-8" />
+  <!-- 모바일 화면 폭 맞춤 -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <!-- 탭 제목 -->
+  <title>PID demo</title>
+  <!-- 검색용 페이지 설명 -->
+  <meta name="claude:search" content="하얀 패널 위의 금속 막대를 모터와 빨간 벨트로 돌리는 PID 제어 데모입니다. 목표 손잡이와 P, I, D 손잡이를 마우스로 돌리고, 막대를 직접 잡아 밀어 볼 수 있습니다. 실물 PID 데모 장치를 웹으로 옮긴 형태입니다." />
+  <style>
+    /* 배경색과 글자색 (밝은/어두운 테마 모두 지원) */
+    :root{color-scheme:light dark;--bg:light-dark(#d9d6cf,#1b1c1e)}
+    :root[data-theme=light]{color-scheme:light}
+    :root[data-theme=dark]{color-scheme:dark}
+    *{box-sizing:border-box;min-width:0}
+    /* 화면 가운데에 패널 하나만 놓음 */
+    body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);
+         font-family:system-ui,"Apple SD Gothic Neo","Malgun Gothic",sans-serif}
+    /* 패널 캔버스: 폭에 맞춰 늘고 줄며, 가로:세로 = 16:9 */
+    canvas{width:min(100vw,1100px);aspect-ratio:16/9;display:block;touch-action:none;cursor:grab}
+  </style>
+</head>
+<body>
+  <!-- 패널 전체를 그리는 캔버스 하나 -->
+  <canvas id="c"></canvas>
+
+<script>
+{ // 전체를 블록으로 감싸 전역 변수 충돌 방지
+
+/* ==========================================================================
+   1. 화면 좌표계
+   설계 좌표는 1600×900으로 고정하고, 실제 화면 크기에 맞게 확대·축소해서 그림
+   ========================================================================== */
+const W = 1600, H = 900;
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let S = 1; // 설계 좌표 → 실제 CSS 픽셀 배율
+
+/* 화면 크기가 바뀌면 캔버스 해상도를 다시 맞추는 함수 */
+function resize() {
+  const r = devicePixelRatio || 1;
+  S = cv.clientWidth / W;
+  cv.width = cv.clientWidth * r;
+  cv.height = cv.clientHeight * r;
+  ctx.setTransform(S * r, 0, 0, S * r, 0, 0); // 이후 그리기는 1600×900 기준으로 하면 됨
+}
+
+/* ==========================================================================
+   2. 부품 배치 (영상 속 패널과 비슷한 위치)
+   ========================================================================== */
+const ARM_C = { x: 560, y: 300 };   // 막대가 꽂힌 위쪽 풀리 중심
+const MOTOR = { x: 560, y: 600 };   // 아래쪽 모터 풀리 중심
+const PULLEY_R = 48;                // 풀리 반지름
+const ARM_LEN = 240;                // 막대 길이
+
+/* 손잡이 3개: P, I, D  (목표 각도는 막대를 마우스로 직접 돌려서 정함)
+   ang: 손잡이가 돌아간 각도 [rad] (0 = 표시선이 위를 향함)
+   gain 손잡이는 −135° ~ +135° 범위가 0 ~ max 값에 대응             */
+const knobs = [
+  { id: 'P',  label: 'P', x: 820,  y: 640, ang: 0,   max: 6 },                 // Kp: 0 ~ 6
+  { id: 'I',  label: 'I', x: 1060, y: 640, ang: 0,   max: 12 },                // Ki: 0 ~ 12
+  { id: 'D',  label: 'D', x: 1300, y: 640, ang: 0,   max: 0.4 }                // Kd: 0 ~ 0.4
+];
+const KR = 62;                      // 손잡이 반지름
+const LIM = 135 * Math.PI / 180;    // 게인 손잡이 회전 한계 ±135°
+
+/* 게인 손잡이 각도 → 게인 값 변환 (선형) */
+const gainOf = k => (k.ang + LIM) / (2 * LIM) * k.max;
+/* 게인 값 → 손잡이 각도 (초기값 설정용) */
+const setGain = (k, v) => { k.ang = v / k.max * 2 * LIM - LIM; };
+
+/* 처음 값: 잘 맞춘 PID */
+setGain(knobs[0], 2.0);   // Kp
+setGain(knobs[1], 3.0);   // Ki
+setGain(knobs[2], 0.15);  // Kd
+
+/* ==========================================================================
+   3. 물리 모델 (모터 + 막대)
+   --------------------------------------------------------------------------
+   J·θ'' = u − b·θ' − (마찰)
+   · 막대가 회전축 근처에 있어 중력 영향은 작으므로 생략
+   · 대신 실제 모터처럼 '쿨롱 마찰(정지 마찰)'을 넣음
+     → P만 쓰면 마찰을 이길 만큼의 오차가 남아 목표 근처에서 멈춤
+     → I를 쓰면 그 작은 오차가 쌓여서 결국 마찰을 이기고 목표에 도달
+   ========================================================================== */
+const J = 0.01;     // 관성 모멘트 [kg·m²]
+const B = 0.02;     // 점성 마찰 계수
+const FC = 0.15;    // 쿨롱(정지) 마찰 토크 [N·m]
+const UMAX = 1.5;   // 모터 최대 토크 [N·m]
+const DT = 0.0005;  // 계산 간격 0.5ms
+
+let th = Math.PI, w = 0; // 막대 각도 [rad] (0 = 오른쪽, π = 왼쪽), 각속도. 처음엔 OFF 상태라 왼쪽에서 시작
+let integ = 0;           // 적분 누적값 ∫e dτ
+let prevE = 0;           // 직전 오차 (미분용)
+let setAng = Math.PI;    // 목표 각도 [rad] (스위치나 마우스로 바뀜)
+
+/* 목표 각도 = 마우스로 돌려 놓은 방향 + 스위치 보정 */
+const target = () => setAng;
+
+/* ---------- PID 계산: 보고서의 시간영역 식 그대로 ----------
+   P = Kp·e,  I = Ki·Σ(e·Δt),  D = Kd·(e − e_prev)/Δt            */
+function pid() {
+  const Kp = gainOf(knobs[0]), Ki = gainOf(knobs[1]), Kd = gainOf(knobs[2]);
+  const e = target() - th;                 // 오차
+  integ += e * DT;                         // 적분: 넓이 누적 (구분구적법)
+  const d = (e - prevE) / DT;              // 미분: 평균변화율로 근사
+  prevE = e;
+  const u = Kp * e + Ki * integ + Kd * d;
+  const us = Math.max(-UMAX, Math.min(UMAX, u)); // 모터 한계
+  // 적분 과적(와인드업) 방지: 모터가 이미 한계인데 같은 방향으로 더 쌓이면 취소
+  if (us !== u && Math.sign(u) === Math.sign(e)) integ -= e * DT;
+  return us;
+}
+
+/* ---------- 물리 한 스텝 ---------- */
+function step() {
+  const u = pid();
+
+  // 정지 상태에서 모터 토크가 정지 마찰보다 작으면 그대로 멈춰 있음
+  if (Math.abs(w) < 1e-4 && Math.abs(u) <= FC) { w = 0; return; }
+
+  // 운동 중 마찰은 움직이는 방향의 반대 (정지 상태면 밀려는 방향의 반대)
+  const dir = Math.abs(w) < 1e-4 ? Math.sign(u) : Math.sign(w);
+  const a = (u - B * w - FC * dir) / J;    // 각가속도
+  const w2 = w + a * DT;
+  // 마찰 때문에 속도 부호가 바뀌는 순간은 '멈춤'으로 처리 (떨림 방지)
+  w = (Math.sign(w2) !== Math.sign(w) && w !== 0) ? 0 : w2;
+  th += w * DT;
+}
+
+/* ==========================================================================
+   4. 그리기
+   ========================================================================== */
+
+/* 단색 원 (풀리, 손잡이 공통) — 그라데이션·그림자 없이 평면으로 */
+function disc(x, y, r, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+}
+
+/* 색상 모음 (단순한 평면 색만 사용) */
+const C = {
+  panel: '#f4f3ef',   // 패널
+  part:  '#b8bbbf',   // 풀리·손잡이 같은 금속 부품
+  dark:  '#2b2d30',   // 표시선·글자
+  belt:  '#d63a2f',   // 빨간 벨트
+  dim:   '#9a9ca0'    // 보조 글자
+};
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+
+  /* (1) 패널: 단색 사각형 */
+  ctx.fillStyle = C.panel;
+  ctx.beginPath(); ctx.roundRect(70, 60, W - 140, H - 120, 18); ctx.fill();
+
+  /* (2) 빨간 벨트: 위·아래 풀리를 감싸는 길쭉한 고리 */
+  ctx.strokeStyle = C.belt; ctx.lineWidth = 16;
+  ctx.beginPath();
+  ctx.roundRect(ARM_C.x - PULLEY_R - 8, ARM_C.y - PULLEY_R - 8,
+                (PULLEY_R + 8) * 2, MOTOR.y - ARM_C.y + (PULLEY_R + 8) * 2, PULLEY_R + 8);
+  ctx.stroke();
+
+  /* (3) 풀리 두 개 */
+  disc(MOTOR.x, MOTOR.y, PULLEY_R, C.part);
+  disc(ARM_C.x, ARM_C.y, PULLEY_R, C.part);
+
+  /* (4) 아래 모터 풀리의 회전 표시선 (벨트로 연결되어 막대와 같이 돎) */
+  ctx.strokeStyle = C.dark; ctx.lineWidth = 5; ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(MOTOR.x, MOTOR.y);
+  ctx.lineTo(MOTOR.x + Math.cos(-th) * PULLEY_R * .75, MOTOR.y + Math.sin(-th) * PULLEY_R * .75);
+  ctx.stroke();
+
+  /* (5) 목표 방향: 흐린 점선 (막대 뒤에 깔리도록 먼저 그림) */
+  const t = target();
+  ctx.strokeStyle = 'rgba(214,58,47,.35)'; ctx.lineWidth = 4; ctx.setLineDash([10, 10]);
+  ctx.beginPath(); ctx.moveTo(ARM_C.x, ARM_C.y);
+  ctx.lineTo(ARM_C.x + Math.cos(-t) * ARM_LEN, ARM_C.y + Math.sin(-t) * ARM_LEN);
+  ctx.stroke(); ctx.setLineDash([]);
+
+  /* (6) 막대 (로봇팔): 단색 굵은 선. 화면은 y가 아래로 커지므로 각도 부호를 뒤집음 */
+  const ex = ARM_C.x + Math.cos(-th) * ARM_LEN, ey = ARM_C.y + Math.sin(-th) * ARM_LEN;
+  ctx.strokeStyle = C.dark; ctx.lineWidth = 18;
+  ctx.beginPath(); ctx.moveTo(ARM_C.x, ARM_C.y); ctx.lineTo(ex, ey); ctx.stroke();
+  disc(ARM_C.x, ARM_C.y, 16, C.dark);                 // 회전축
+
+  /* (7) 토글 스위치 */
+  drawSwitch();
+
+  /* (8) P·I·D 손잡이 3개 */
+  knobs.forEach(k => {
+    disc(k.x, k.y, KR, C.part);
+    // 표시선 (손잡이가 가리키는 방향, 0 = 위쪽)
+    ctx.strokeStyle = C.dark; ctx.lineWidth = 7;
+    ctx.beginPath();
+    ctx.moveTo(k.x + Math.sin(k.ang) * 14, k.y - Math.cos(k.ang) * 14);
+    ctx.lineTo(k.x + Math.sin(k.ang) * (KR - 10), k.y - Math.cos(k.ang) * (KR - 10));
+    ctx.stroke();
+    // 라벨 (P, I, D) 과 현재 게인 값
+    if (k.label) {
+      ctx.fillStyle = C.dark;
+      ctx.font = '600 58px system-ui, sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText(k.label, k.x, k.y - KR - 40);
+      ctx.fillStyle = C.dim; ctx.font = '26px system-ui, sans-serif';
+      ctx.fillText(gainOf(k).toFixed(k.max < 1 ? 2 : 1), k.x, k.y + KR + 52);
+    }
+  });
+}
+
+/* ==========================================================================
+   4-1. 토글 스위치 (영상 속 위/아래로 젖히는 스위치)
+   --------------------------------------------------------------------------
+   · 위로 젖히면 ON  → 목표가 오른쪽(0°)
+   · 아래로 젖히면 OFF → 목표가 왼쪽(180°)
+   · 목표가 '계단'처럼 한 번에 바뀌는 스텝 입력 → 막대가 위쪽으로 반 바퀴 돌아 이동
+   ========================================================================== */
+const SW = { x: 300, y: 640, w: 44, h: 120 };  // 스위치 몸체 위치·크기
+let swUp = false;                               // 스위치가 위(ON)로 젖혀져 있는지 (처음엔 OFF)
+
+/* 스위치를 젖히면 목표를 오른쪽(ON) 또는 왼쪽(OFF)으로 바꿈
+   같은 방향이라도 한 바퀴(2π) 차이가 나는 각도가 여러 개 있으므로,
+   지금 목표와 가장 가까운 쪽을 골라 막대가 짧은 길로 돌게 함
+   (정확히 반대편일 때는 오른쪽↔왼쪽 모두 위쪽으로 반 바퀴 돎) */
+function setSwitch(up) {
+  swUp = up;
+  const want = up ? 0 : Math.PI;
+  setAng += Math.atan2(Math.sin(want - setAng), Math.cos(want - setAng));
+}
+
+
+/* 스위치 그리기: 세로 홈 + 위/아래 끝에 있는 레버 머리 */
+function drawSwitch() {
+  ctx.fillStyle = C.part;
+  ctx.beginPath(); ctx.roundRect(SW.x - SW.w / 2, SW.y - SW.h / 2, SW.w, SW.h, SW.w / 2); ctx.fill();
+  const ly = SW.y + (swUp ? -1 : 1) * (SW.h / 2 - SW.w / 2);  // 레버 머리 위치
+  ctx.strokeStyle = C.dark; ctx.lineWidth = 10; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(SW.x, SW.y); ctx.lineTo(SW.x, ly); ctx.stroke();  // 레버 몸통
+  disc(SW.x, ly, 20, C.dark);                                                     // 레버 머리
+  disc(SW.x, SW.y, 8, C.panel);                                                   // 회전축 표시
+  // ON / OFF 글자 (켜진 쪽은 진하게)
+  ctx.font = '600 26px system-ui, sans-serif'; ctx.textAlign = 'center';
+  ctx.fillStyle = swUp ? C.dark : C.dim;  ctx.fillText('ON',  SW.x, SW.y - SW.h / 2 - 18);
+  ctx.fillStyle = swUp ? C.dim : C.dark;  ctx.fillText('OFF', SW.x, SW.y + SW.h / 2 + 40);
+}
+
+/* 스위치 영역을 클릭했는지 */
+const onSwitch = p => Math.abs(p.x - SW.x) < SW.w && Math.abs(p.y - SW.y) < SW.h / 2 + 20;
+
+/* ==========================================================================
+   5. 마우스/터치 조작
+   ========================================================================== */
+let drag = null;     // 지금 잡고 있는 대상: 손잡이 객체 또는 'arm'(목표 돌리기)
+let lastA = 0;       // 직전 포인터 각도 (손잡이 회전량 계산용)
+
+/* 화면 좌표 → 설계 좌표(1600×900) 변환 */
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / S, y: (e.clientY - r.top) / S };
+}
+/* 막대가 도는 원 안을 눌렀는지 (그 안 어디를 눌러도 목표를 돌릴 수 있게) */
+const inArmZone = p => Math.hypot(p.x - ARM_C.x, p.y - ARM_C.y) < ARM_LEN + 40;
+
+/* 포인터 방향으로 목표 각도 설정
+   ±180° 경계에서 값이 튀지 않도록 지금 목표와 가장 가까운 각도로 맞춤
+ */
+function aimAt(p) {
+  const raw = Math.atan2(-(p.y - ARM_C.y), p.x - ARM_C.x);
+  setAng += Math.atan2(Math.sin(raw - setAng), Math.cos(raw - setAng));
+}
+/* 손잡이 기준 포인터 각도 (0 = 위쪽, 시계방향 +) */
+const angAt = (k, p) => Math.atan2(p.x - k.x, -(p.y - k.y));
+
+cv.addEventListener('pointerdown', e => {
+  const p = pos(e);
+  // 스위치를 눌렀으면: 위쪽 절반을 누르면 위로, 아래쪽 절반을 누르면 아래로 젖힘 (같은 쪽이면 반대로 토글)
+  if (onSwitch(p)) {
+    const want = p.y < SW.y;
+    setSwitch((want === swUp) ? !swUp : want);
+    return;
+  }
+  const k = knobs.find(k => Math.hypot(p.x - k.x, p.y - k.y) < KR + 14);
+  if (k) { drag = k; lastA = angAt(k, p); }          // 손잡이 잡기
+  else if (inArmZone(p)) { drag = 'arm'; aimAt(p); }  // 막대 주변을 누르면 그 방향이 목표
+  if (drag) { cv.setPointerCapture(e.pointerId); cv.style.cursor = 'grabbing'; }
+});
+
+cv.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const p = pos(e);
+  if (drag === 'arm') {
+    aimAt(p);   // 드래그하는 동안 목표가 포인터를 따라감 → 막대는 PID로 뒤쫓아 옴
+    return;
+  }
+  // 손잡이: 직전 각도와의 차이만큼 회전 (±180° 경계 보정)
+  const a = angAt(drag, p);
+  let da = Math.atan2(Math.sin(a - lastA), Math.cos(a - lastA));
+  lastA = a;
+  drag.ang = Math.max(-LIM, Math.min(LIM, drag.ang + da)); // 게인: ±135° 제한
+});
+
+/* 손을 떼면 드래그 종료 */
+const release = () => { drag = null; cv.style.cursor = 'grab'; };
+cv.addEventListener('pointerup', release);
+cv.addEventListener('pointercancel', release);
+
+/* 마우스 휠로도 손잡이를 돌릴 수 있게 */
+cv.addEventListener('wheel', e => {
+  const p = pos(e);
+  const k = knobs.find(k => Math.hypot(p.x - k.x, p.y - k.y) < KR + 14);
+  if (!k) return;
+  e.preventDefault();
+  const da = -Math.sign(e.deltaY) * 0.08;
+  k.ang = Math.max(-LIM, Math.min(LIM, k.ang + da));
+}, { passive: false });
+
+/* ==========================================================================
+   6. 메인 루프: 실제 흐른 시간만큼 물리를 계산하고 다시 그림
+   ========================================================================== */
+let last = null;
+function loop(now) {
+  const dt = last === null ? 0 : Math.min(0.05, (now - last) / 1000);
+  last = now;
+  for (let i = 0, n = Math.round(dt / DT); i < n; i++) step();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
